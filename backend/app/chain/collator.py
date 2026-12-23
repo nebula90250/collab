@@ -12,6 +12,7 @@ Pulls `eth_getLogs` for the escrow and token contracts and applies the decoded e
 Every raw log is stored exactly once (unique on tx_hash + log_index).
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -52,6 +53,9 @@ def ts(raw: int) -> datetime | None:
     return datetime.fromtimestamp(raw, tz=timezone.utc) if raw else None
 
 
+_sync_lock = asyncio.Lock()
+
+
 class Collator:
     def __init__(self, session: AsyncSession, eth: EthClient, settings: Settings) -> None:
         self.session = session
@@ -64,6 +68,10 @@ class Collator:
     # ------------------------------------------------------------------
 
     async def sync(self) -> int:
+        async with _sync_lock:
+            return await self._sync()
+
+    async def _sync(self) -> int:
         if not self.settings.contracts_configured:
             raise ChainError('contracts are not configured (set TOKEN_ADDRESS / ESCROW_ADDRESS)')
 
@@ -155,7 +163,7 @@ class Collator:
             on_chain_id=task_id,
             customer_id=customer.id,
             title=decoded['title'] or f'Task #{task_id}',
-            description='',
+            description=decoded['description'],
             amount=self._amount(decoded['amount']),
             status=TaskStatus(decoded['status']),
             freelancer_wallet=decoded['freelancer'] if decoded['freelancer'] != '0x' + '0' * 40 else None,
@@ -215,28 +223,18 @@ class Collator:
             customer = await self._user_by_wallet(ev.data.get('customer', ''))
             if customer is None:
                 return  # unregistered wallet -> picked up by sync_missing_tasks
-            title = ev.data.get('title')
-            description = ''
-            amount = ev.data.get('amount', 0)
-            created_at = ts(ev.block_number)
-            if not title:
-                # The log data may carry only the ABI heads (no string bytes); fall back to
-                # the contract's own getTask view for the full record.
-                try:
-                    onchain = decode_eth_call(
-                        await self.eth.call(
-                            self.settings.escrow_address, 'getTask', ['uint256'], [f'{task_id:064x}']
-                        )
-                    )
-                    title = onchain['title']
-                    amount = onchain['amount']
-                    created_at = ts(onchain['createdAt']) or created_at
-                except Exception:  # noqa: BLE001 - keep the log-only fields
-                    pass
+            raw = await self.eth.call(
+                self.settings.escrow_address, 'getTask', ['uint256'], [f'{task_id:064x}']
+            )
+            onchain = decode_eth_call(raw)
+            title = onchain['title']
+            description = onchain['description']
+            amount = onchain['amount']
+            created_at = ts(onchain['createdAt'])
             self.session.add(TaskDataset(
                 on_chain_id=task_id,
                 customer_id=customer.id,
-                title=title or f'Task #{task_id}',
+                title=(title or f'Task #{task_id}')[:200],
                 description=description,
                 amount=self._amount(amount),
                 status=TaskStatus.OPEN,
@@ -258,7 +256,28 @@ class Collator:
                 self.notices.append(NotificationDataset(
                     user_id=task.customer_id,
                     event_id=event.id,
-                    message=f'Freelancer accepted your task #{task_id} "{task.title}".',
+                    message=f'Freelancer accepted your task #{task_id} "{task.title[:100]}".',
+                ))
+        elif ev.name == 'Workflow':
+            task.status = TaskStatus(ev.data['stage'])
+            label = {
+                TaskStatus.SUBMITTED: 'Работа передана на проверку',
+                TaskStatus.REVISION: 'Запрошена доработка',
+                TaskStatus.DISPUTED: 'Открыт спор',
+                TaskStatus.COMPLETED: 'Арбитр вынес решение',
+            }[task.status]
+            recipients = {task.customer_id}
+            worker = await self._user_by_wallet(task.freelancer_wallet or '')
+            if worker:
+                recipients.add(worker.id)
+            if task.status == TaskStatus.DISPUTED:
+                address = await self.eth.call(self.settings.escrow_address, 'admin', [], [])
+                arbiter = await self._user_by_wallet('0x' + address[-40:])
+                if arbiter:
+                    recipients.add(arbiter.id)
+            for uid in recipients:
+                self.notices.append(NotificationDataset(
+                    user_id=uid, event_id=event.id, message=f'№{task_id} · {label}',
                 ))
         elif ev.name == 'TaskPaid':
             task.status = TaskStatus.COMPLETED
@@ -272,14 +291,14 @@ class Collator:
             self.notices.append(NotificationDataset(
                 user_id=task.customer_id,
                 event_id=event.id,
-                message=f'You approved task #{task_id}. {released}.',
+                message=f'Task #{task_id} settled. {released}.',
             ))
             freelancer = await self._user_by_wallet(task.freelancer_wallet or '')
             if freelancer is not None:
                 self.notices.append(NotificationDataset(
                     user_id=freelancer.id,
                     event_id=event.id,
-                    message=f'You were paid {paid} COLLAB for task #{task_id} "{task.title}".',
+                    message=f'You were paid {paid} COLLAB for task #{task_id} "{task.title[:100]}".',
                 ))
         elif ev.name == 'TaskCancelled':
             task.status = TaskStatus.CANCELLED
@@ -299,7 +318,7 @@ class Collator:
                 self.notices.append(NotificationDataset(
                     user_id=freelancer.id,
                     event_id=event.id,
-                    message=f'Delivery deadline passed for task #{task_id}; escrow claimed.',
+                    message=f'Review deadline passed for task #{task_id}; escrow claimed.',
                 ))
 
         await self.session.flush()

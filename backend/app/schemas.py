@@ -32,7 +32,7 @@ class AuthResponse(BaseModel):
 class TaskCreateRequest(BaseModel):
     title: str = Field(min_length=3, max_length=200)
     description: str = Field(default='', max_length=5000)
-    amount: Decimal = Field(gt=0, description='Budget in whole COLLAB tokens, escrowed by createTask')
+    amount: Decimal = Field(gt=0, max_digits=30, decimal_places=18, description='Budget in whole COLLAB tokens, escrowed by createTask')
     delivery_period_days: int = Field(default=7, ge=1, le=365)
 
 
@@ -54,3 +54,15 @@ class ConfirmRequest(BaseModel):
         if not (value.startswith('0x') and len(value) == 66):
             raise ValueError('must be a 0x-prefixed 32 byte transaction hash')
         return value
+
+
+class WorkflowRequest(BaseModel):
+    note: str = Field(min_length=1, max_length=1000)
+    pay_amount: Decimal | None = Field(default=None, ge=0, max_digits=30, decimal_places=18)
+
+    @field_validator('note')
+    @classmethod
+    def validate_note(cls, value: str) -> str:
+        if not value.strip() or '\x00' in value:
+            raise ValueError('Укажите комментарий')
+        return value.strip()

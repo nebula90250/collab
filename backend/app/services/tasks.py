@@ -1,18 +1,17 @@
 """Task lifecycle. State-changing endpoints never move money themselves; they return an
 unsigned transaction, the client wallet signs & broadcasts it, then
-`POST /api/tasks/{id}/confirm` makes the server wait for the receipt and re-index."""
+`POST /api/tasks/confirm` makes the server wait for the receipt and re-index."""
 
 import asyncio
 import time
 from decimal import Decimal
 
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chain.abi import decode_eth_call
 from app.chain.collator import Collator, fmt_tokens
 from app.chain.eth import EthClient
-from app.chain.tx import UnsignedTx
+from app.chain.tx import FunctionCall, UnsignedTx, build_tx, encode_note
 from app.config import Settings
 from app.db.models import TaskDataset, TaskStatus, UserDataset
 from app.errors import ChainError, ConflictError, ForbiddenError
@@ -60,6 +59,9 @@ class TaskService:
             self.settings.escrow_address, 'getTask', ['uint256'], [f'{task.on_chain_id:064x}']
         )
         decoded = decode_eth_call(raw)
+        decoded['deadline'] = await self.eth.call_uint256(
+            self.settings.escrow_address, 'deadlineOf', ['uint256'], [f'{task.on_chain_id:064x}']
+        )
         decoded['amount_formatted'] = fmt_tokens(decoded['amount'], self.settings.token_decimals)
         decoded['balance_formatted'] = fmt_tokens(decoded['balance'], self.settings.token_decimals)
         return decoded
@@ -85,18 +87,6 @@ class TaskService:
         if amount_raw <= 0:
             raise ConflictError('amount must be greater than zero')
 
-        # A task can be in flight (createTask signed but not mined) for a while; the
-        # DB caps duplicate submissions to this many pending rows, and the escrow
-        # contract caps unsettled tasks per customer on-chain.
-        pending = await self.session.scalar(
-            select(func.count(TaskDataset.id)).where(
-                TaskDataset.customer_id == user.id,
-                TaskDataset.on_chain_id.is_(None),
-            )
-        )
-        if pending >= 2:
-            raise ConflictError('you already have two task submissions waiting for on-chain confirmation')
-
         approve = await self.access.build_token_approval_tx(self.eth, self.settings, user, amount_raw)
         # createTask pulls the budget with transferFrom, so simulate the approval first
         # when the current allowance is too low (gas estimation on eth_call can't see it).
@@ -119,15 +109,6 @@ class TaskService:
         unsigned = await self.access.build_create_task_tx(
             self.eth, self.settings, user, amount_raw, delivery_period_days * 86_400, title, description,
         )
-        self.session.add(TaskDataset(
-            customer_id=user.id,
-            title=title,
-            description=description,
-            amount=amount,
-            status=TaskStatus.OPEN,
-            create_tx_hash=f'pending:{unsigned.nonce}',
-        ))
-        await self.session.commit()
         return _tx_payload(unsigned)
 
     async def accept_task(self, user: UserDataset, task: TaskDataset) -> dict:
@@ -145,19 +126,48 @@ class TaskService:
         await self._require_customer(task, user)
         if task.on_chain_id is None:
             raise ConflictError('task is not indexed on-chain yet')
-        if task.status != TaskStatus.IN_PROGRESS:
-            raise ConflictError(f'task is {task.status.value}, only in-progress tasks can be approved')
+        if task.status != TaskStatus.SUBMITTED:
+            raise ConflictError(f'task is {task.status.value}, only submitted tasks can be approved')
 
         on_chain = await self.on_chain(task) or {}
         balance = int(on_chain.get('balance') or 0)
         pay_raw = self.to_raw(pay_amount) if pay_amount is not None else balance
-        if pay_raw > balance:
+        if pay_raw != balance:
             raise ConflictError(
-                f'pay amount exceeds escrow balance {fmt_tokens(balance, self.settings.token_decimals)}'
+                f'approve requires full balance {fmt_tokens(balance, self.settings.token_decimals)}'
             )
 
         unsigned = await self.access.build_approve_tx(self.eth, self.settings, user, task.on_chain_id, pay_raw)
         return _tx_payload(unsigned)
+
+    async def workflow(self, user: UserDataset, task: TaskDataset, action: str,
+                       note: str, pay_amount: Decimal | None) -> dict:
+        if task.on_chain_id is None:
+            raise ConflictError('Задание ещё не подтверждено')
+        worker = task.freelancer_wallet == user.wallet_address
+        customer = task.customer_id == user.id
+        active = (TaskStatus.IN_PROGRESS, TaskStatus.REVISION)
+        methods = {
+            'submit': ('submitWork(uint256,string)', active, worker),
+            'revision': ('requestRevision(uint256,string)', (TaskStatus.SUBMITTED,), customer),
+            'dispute': ('openDispute(uint256,string)', (*active, TaskStatus.SUBMITTED), worker or customer),
+            'resolve': ('resolveDispute(uint256,uint128,string)', (TaskStatus.DISPUTED,), False),
+        }
+        signature, statuses, allowed = methods[action]
+        paid = None
+        if action == 'resolve':
+            admin = await self.eth.call(self.settings.escrow_address, 'admin', [], [])
+            allowed = user.wallet_address == '0x' + admin[-40:].lower()
+            if pay_amount is None or pay_amount > task.amount:
+                raise ConflictError('Укажите выплату в пределах бюджета')
+            paid = self.to_raw(pay_amount)
+        if not allowed:
+            raise ForbiddenError('Нет прав на это действие')
+        if task.status not in statuses:
+            raise ConflictError('Обновите статус задания')
+        call = FunctionCall(self.settings.escrow_address, signature,
+                            encode_note(task.on_chain_id, note, paid))
+        return _tx_payload(await build_tx(self.eth, user.wallet_address, call))
 
     async def cancel_task(self, user: UserDataset, task: TaskDataset) -> dict:
         await self._require_customer(task, user)
@@ -172,7 +182,7 @@ class TaskService:
     async def claim_task(self, user: UserDataset, task: TaskDataset) -> dict:
         if task.on_chain_id is None:
             raise ConflictError('task is not indexed on-chain yet')
-        if task.status != TaskStatus.IN_PROGRESS:
+        if task.status != TaskStatus.SUBMITTED:
             raise ConflictError(f'task is {task.status.value}')
         if (task.freelancer_wallet or '') != user.wallet_address:
             raise ForbiddenError('only the assigned freelancer can claim after the deadline')
