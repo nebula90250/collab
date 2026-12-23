@@ -15,7 +15,8 @@ from app.chain.keccak import event_signature
 TOKEN_NAME = 'CollabToken'
 ESCROW_NAME = 'FreelanceEscrow'
 
-TASK_STATUS_NAMES = {0: 'none', 1: 'open', 2: 'in_progress', 3: 'completed', 4: 'cancelled'}
+TASK_STATUS_NAMES = {0: 'none', 1: 'open', 2: 'in_progress', 3: 'completed', 4: 'cancelled',
+                     5: 'submitted', 6: 'revision', 7: 'disputed'}
 
 # ---------------------------------------------------------------------------
 # Function signatures (for eth_call / tx building)
@@ -39,6 +40,7 @@ ESCROW_VIEW_FUNCTIONS: dict[str, list[str]] = {
 EVENTS: dict[str, list[str]] = {
     # FreelanceEscrow
     'TaskCreated': ['uint256', 'address', 'uint128', 'string'],
+    'Workflow': ['uint256', 'address', 'uint8', 'uint64', 'string'],
     'TaskAccepted': ['uint256', 'address'],
     'TaskPaid': ['uint256', 'address', 'uint128', 'uint128'],
     'TaskCancelled': ['uint256', 'address', 'uint128'],
@@ -84,13 +86,13 @@ def _string_at(raw: bytes, index: int, n_words: int) -> str | None:
     if index < 0 or index >= n_words:
         return None
     length = int.from_bytes(raw[index * 32:(index + 1) * 32], 'big')
-    if length > 4096:
+    if length > 20000:
         return None
     data = raw[(index + 1) * 32:(index + 1) * 32 + length]
     if len(data) < length:
         return None
     text = data.decode('utf-8', 'replace')
-    return text if text.isprintable() else None
+    return text.replace('\x00', '')
 
 
 def _decode_task_tuple(raw: bytes) -> tuple[str, str, int, int, int, int, int, int, str, str]:
@@ -218,6 +220,15 @@ def decode_log(log: dict[str, Any]) -> DecodedLog | None:
             strings = _decode_event_strings(data)
             if strings:
                 decoded['title'] = strings[0]
+        elif name == 'Workflow':
+            task_id = int(topics[1], 16)
+            raw = _to_bytes(data)
+            decoded = {
+                'actor': _address(topics[2][2:]),
+                'stage': TASK_STATUS_NAMES[_uint(_word(data, 0))],
+                'deadline': _uint(_word(data, 1)),
+                'note': _string_at(raw, _uint(_word(data, 2)) // 32, len(raw) // 32) or '',
+            }
         elif name == 'TaskAccepted':
             task_id = int(topics[1], 16)
             decoded = {'freelancer': _address(topics[2][2:])}

@@ -1,6 +1,6 @@
 import logging
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from dishka import FromDishka
 from dishka.integrations.fastapi import DishkaRoute
@@ -18,6 +18,7 @@ from app.schemas import (
     LoginRequest,
     RegisterRequest,
     TaskCreateRequest,
+    WorkflowRequest,
 )
 from app.services.access import AccessService
 from app.services.accounts import AccountService
@@ -146,6 +147,9 @@ async def me(
     )
     return {
         **user_out(user),
+        'is_arbiter': user.wallet_address == '0x' + (
+            await eth.call(settings.escrow_address, 'admin', [], [])
+        )[-40:].lower(),
         'balance': fmt_tokens(raw, settings.token_decimals),
         'balance_raw': str(raw),
     }
@@ -195,6 +199,14 @@ async def get_task(
 ) -> dict:
     task = await access.get_task(task_id)
     payload = task_out(task, settings)
+    payload['history'] = []
+    if task.on_chain_id is not None:
+        for ev in reversed(await access.events(task.on_chain_id)):
+            if ev.event_name == 'Workflow':
+                payload['history'].append(ev.payload)
+            if ev.event_name in ('TaskPaid', 'TimeoutClaimed'):
+                payload['paid'] = fmt_tokens(ev.payload.get('paid', ev.payload.get('amount', 0)), settings.token_decimals)
+                payload['refund'] = fmt_tokens(ev.payload.get('refund', 0), settings.token_decimals)
     try:
         payload['on_chain'] = await tasks.on_chain(task)
     except Exception as exc:  # noqa: BLE001
@@ -263,6 +275,19 @@ async def claim_task(
 # ---------------------------------------------------------------------------
 # Notifications / events / indexer
 # ---------------------------------------------------------------------------
+
+@api.post('/tasks/{task_id}/{action}')
+async def workflow(
+    task_id: int,
+    action: Literal['submit', 'revision', 'dispute', 'resolve'],
+    payload: WorkflowRequest,
+    user: UserDataset = Depends(get_current_user),
+    access: FromDishka[AccessService] = None,
+    tasks: FromDishka[TaskService] = None,
+) -> dict:
+    task = await access.get_task(task_id)
+    return await tasks.workflow(user, task, action, payload.note, payload.pay_amount)
+
 
 @api.get('/notifications')
 async def notifications(

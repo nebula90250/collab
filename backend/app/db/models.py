@@ -58,6 +58,9 @@ class TaskStatus(str, enum.Enum):
     IN_PROGRESS = 'in_progress'
     COMPLETED = 'completed'
     CANCELLED = 'cancelled'
+    SUBMITTED = 'submitted'
+    REVISION = 'revision'
+    DISPUTED = 'disputed'
 
 
 class TaskDataset(Base):

@@ -9,9 +9,8 @@ pragma solidity ^0.8.24;
 ///   2. Customer approves this contract, then `createTask(...)` pulls the budget into escrow
 ///      and publishes the task.
 ///   3. A freelancer calls `acceptTask(...)` and becomes the assigned worker.
-///   4. Customer calls `approveAndPay(...)` -> worker receives the payment, any rest is refunded.
-///   5. If the customer does nothing for `deliveryPeriod`, the freelancer can call `claimAfterTimeout()`.
-///      If the freelancer abandons the task, the customer can call `cancelTask()` and get a refund.
+///   4. The worker submits a result. The customer may approve or request changes.
+///   5. A dispute freezes funds until the independent administrator settles it.
 ///
 /// Every escrow entry keeps its own `balance`, so the contract can be reused across tasks and
 /// an accidental token transfer cannot be "claimed" by anybody.
@@ -21,7 +20,10 @@ contract CollabEscrow {
         Open,
         InProgress,
         Completed,
-        Cancelled
+        Cancelled,
+        Submitted,
+        Revision,
+        Disputed
     }
 
     struct Task {
@@ -42,6 +44,10 @@ contract CollabEscrow {
 
     uint256 public nextTaskId = 1;
     mapping(uint256 => Task) private _tasks;
+
+    uint64 public constant REVIEW_PERIOD = 2 days;
+    mapping(uint256 => uint64) private deadlines;
+    event Workflow(uint256 indexed taskId, address indexed actor, uint8 stage, uint64 deadline, string note);
 
     event TaskCreated(uint256 indexed taskId, address indexed customer, uint128 amount, string title);
     event TaskAccepted(uint256 indexed taskId, address indexed freelancer);
@@ -101,6 +107,8 @@ contract CollabEscrow {
         string calldata title,
         string calldata description
     ) external nonReentrant returns (uint256 taskId) {
+        require(msg.sender != admin, "Arbiter cannot trade");
+        require(deliveryPeriod > 0 && deliveryPeriod <= 365 days, "Invalid period");
         if (amount == 0) revert ZeroAmount();
         if (bytes(title).length == 0) revert EmptyTitle();
 
@@ -123,90 +131,98 @@ contract CollabEscrow {
         emit TaskCreated(taskId, msg.sender, amount, title);
     }
 
-    /// @notice Customer is satisfied: pays the freelancer and refunds the unused budget.
-    /// @param payAmount Amount sent to the freelancer; must not exceed the escrowed balance.
-    function approveAndPay(uint256 taskId, uint128 payAmount)
-        external
-        nonReentrant
-        onlyCustomer(taskId)
-        inStatus(taskId, TaskStatus.InProgress)
+    function acceptTask(uint256 id) external inStatus(id, TaskStatus.Open) {
+        Task storage t = _tasks[id];
+        require(msg.sender != admin, "Arbiter cannot trade");
+        if (msg.sender == t.customer) revert CustomerCannotWork(id);
+        t.freelancer = msg.sender;
+        t.acceptedAt = uint64(block.timestamp);
+        deadlines[id] = t.acceptedAt + t.deliveryPeriod;
+        t.status = TaskStatus.InProgress;
+        emit TaskAccepted(id, msg.sender);
+    }
+
+    function _change(uint256 id, TaskStatus stage, string calldata note, uint64 deadline) private {
+        require(bytes(note).length > 0 && bytes(note).length <= 4000, "Invalid note");
+        _tasks[id].status = stage;
+        deadlines[id] = deadline;
+        emit Workflow(id, msg.sender, uint8(stage), deadline, note);
+    }
+
+    function submitWork(uint256 id, string calldata note) external {
+        Task storage t = _tasks[id];
+        if (msg.sender != t.freelancer) revert NotFreelancer(id);
+        require(t.status == TaskStatus.InProgress || t.status == TaskStatus.Revision, "Cannot submit");
+        require(block.timestamp < deadlines[id], "Delivery expired");
+        _change(id, TaskStatus.Submitted, note, uint64(block.timestamp) + REVIEW_PERIOD);
+    }
+
+    function requestRevision(uint256 id, string calldata note)
+        external onlyCustomer(id) inStatus(id, TaskStatus.Submitted)
     {
-        Task storage task = _tasks[taskId];
-        if (payAmount == 0) revert ZeroAmount();
-        if (payAmount > task.balance) revert PaymentExceedsBalance(payAmount, task.balance);
-
-        uint128 refund = task.balance - payAmount;
-        task.balance = 0;
-        task.status = TaskStatus.Completed;
-
-        _pushTokens(task.freelancer, payAmount);
-        if (refund > 0) _pushTokens(task.customer, refund);
-
-        emit TaskPaid(taskId, task.freelancer, payAmount, refund);
+        require(block.timestamp < deadlines[id], "Review expired");
+        _change(id, TaskStatus.Revision, note, uint64(block.timestamp) + REVIEW_PERIOD);
     }
 
-    /// @notice Refunds the customer and re-opens the task for other freelancers.
-    ///         Allowed while the task is Open or if the assigned freelancer is still within the deadline.
-    function cancelTask(uint256 taskId)
-        external
-        nonReentrant
-        onlyCustomer(taskId)
+    function openDispute(uint256 id, string calldata note) external {
+        Task storage t = _tasks[id];
+        require(msg.sender == t.customer || msg.sender == t.freelancer, "Not a party");
+        require(t.status == TaskStatus.InProgress || t.status == TaskStatus.Revision ||
+            t.status == TaskStatus.Submitted, "Cannot dispute");
+        if (t.status == TaskStatus.Submitted) require(block.timestamp < deadlines[id], "Review expired");
+        _change(id, TaskStatus.Disputed, note, 0);
+    }
+
+    function resolveDispute(uint256 id, uint128 paid, string calldata note)
+        external nonReentrant inStatus(id, TaskStatus.Disputed)
     {
-        Task storage task = _tasks[taskId];
-        if (task.status == TaskStatus.InProgress && _deadlineReached(task)) {
-            // After the deadline the freelancer is entitled to claim, customer cannot cancel anymore.
-            revert WrongStatus(taskId, TaskStatus.Open, task.status);
-        }
-        if (task.status != TaskStatus.Open && task.status != TaskStatus.InProgress) {
-            revert WrongStatus(taskId, TaskStatus.Open, task.status);
-        }
-
-        uint128 refund = task.balance;
-        task.balance = 0;
-        task.status = TaskStatus.Cancelled;
-
-        _pushTokens(task.customer, refund);
-        emit TaskCancelled(taskId, task.customer, refund);
+        require(msg.sender == admin, "Arbiter only");
+        _change(id, TaskStatus.Completed, note, 0);
+        _settle(id, paid);
     }
 
-    // ---------------------------------------------------------------------
-    // Freelancer
-    // ---------------------------------------------------------------------
-
-    /// @notice Freelancer takes an open task.
-    function acceptTask(uint256 taskId) external inStatus(taskId, TaskStatus.Open) {
-        Task storage task = _tasks[taskId];
-        if (msg.sender == task.customer) revert CustomerCannotWork(taskId);
-
-        task.freelancer = msg.sender;
-        task.acceptedAt = uint64(block.timestamp);
-        task.status = TaskStatus.InProgress;
-
-        emit TaskAccepted(taskId, msg.sender);
-    }
-
-    /// @notice Freelancer waited longer than `deliveryPeriod` without the customer reacting.
-    ///         Gets the full escrowed amount.
-    function claimAfterTimeout(uint256 taskId)
-        external
-        nonReentrant
-        inStatus(taskId, TaskStatus.InProgress)
+    function approveAndPay(uint256 id, uint128 paid)
+        external nonReentrant onlyCustomer(id) inStatus(id, TaskStatus.Submitted)
     {
-        Task storage task = _tasks[taskId];
-        if (task.freelancer != msg.sender) revert NotFreelancer(taskId);
-        if (!_deadlineReached(task)) revert DeadlineNotReached(taskId);
-
-        uint128 paid = task.balance;
-        task.balance = 0;
-        task.status = TaskStatus.Completed;
-
-        _pushTokens(task.freelancer, paid);
-        emit TimeoutClaimed(taskId, task.freelancer, paid);
+        require(paid == _tasks[id].balance, "Full payment required");
+        _settle(id, paid);
     }
 
-    // ---------------------------------------------------------------------
-    // Views
-    // ---------------------------------------------------------------------
+    function _settle(uint256 id, uint128 paid) private {
+        Task storage t = _tasks[id];
+        if (paid > t.balance) revert PaymentExceedsBalance(paid, t.balance);
+        uint128 refund = t.balance - paid;
+        t.balance = 0;
+        t.status = TaskStatus.Completed;
+        delete deadlines[id];
+        _pushTokens(t.freelancer, paid);
+        _pushTokens(t.customer, refund);
+        emit TaskPaid(id, t.freelancer, paid, refund);
+    }
+
+    function cancelTask(uint256 id) external nonReentrant onlyCustomer(id) {
+        Task storage t = _tasks[id];
+        require(t.status == TaskStatus.Open ||
+            (t.status == TaskStatus.InProgress && block.timestamp >= deadlines[id]), "Cannot cancel");
+        uint128 refund = t.balance;
+        t.balance = 0;
+        t.status = TaskStatus.Cancelled;
+        delete deadlines[id];
+        _pushTokens(t.customer, refund);
+        emit TaskCancelled(id, t.customer, refund);
+    }
+
+    function claimAfterTimeout(uint256 id) external nonReentrant inStatus(id, TaskStatus.Submitted) {
+        Task storage t = _tasks[id];
+        if (msg.sender != t.freelancer) revert NotFreelancer(id);
+        if (block.timestamp < deadlines[id]) revert DeadlineNotReached(id);
+        uint128 paid = t.balance;
+        t.balance = 0;
+        t.status = TaskStatus.Completed;
+        delete deadlines[id];
+        _pushTokens(t.freelancer, paid);
+        emit TimeoutClaimed(id, t.freelancer, paid);
+    }
 
     function getTask(uint256 taskId) external view returns (Task memory) {
         Task memory task = _tasks[taskId];
@@ -221,16 +237,7 @@ contract CollabEscrow {
     function deadlineOf(uint256 taskId) external view returns (uint64) {
         Task storage task = _tasks[taskId];
         if (task.status == TaskStatus.None) revert InvalidTask(taskId);
-        if (task.status != TaskStatus.InProgress) return 0;
-        return task.acceptedAt + task.deliveryPeriod;
-    }
-
-    // ---------------------------------------------------------------------
-    // Internal
-    // ---------------------------------------------------------------------
-
-    function _deadlineReached(Task storage task) private view returns (bool) {
-        return task.status == TaskStatus.InProgress && block.timestamp >= uint256(task.acceptedAt) + task.deliveryPeriod;
+        return deadlines[taskId];
     }
 
     function _pullTokens(address from, uint256 amount) private {

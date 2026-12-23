@@ -1,0 +1,17 @@
+name: collab-ui
+services:
+  frontend:
+    image: node:24-alpine
+    working_dir: /app
+    command: ["node", "server.js"]
+    restart: unless-stopped
+    volumes:
+      - ./server.js:/app/server.js:ro
+      - ./public:/app/public:ro
+    ports:
+      - "127.0.0.1:5173:5173"
+    environment:
+      COLLAB_HOST: 0.0.0.0
+      API_URL: http://host.docker.internal:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

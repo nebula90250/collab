@@ -70,9 +70,8 @@ def _split_signature(signature: str) -> tuple[str, list[str]]:
 
 def encode_string_args(*values: str) -> str:
     """ABI-encode a tail of dynamic `string` arguments."""
-    out = ''
     if not values:
-        return out
+        return ''
     # offsets are relative to the start of the dynamic-arguments block
     head_size = 32 * len(values)
     body = ''
@@ -91,7 +90,7 @@ def encode_string_args(*values: str) -> str:
 def encode_create_task(amount_raw: int, delivery_period: int, title: str, description: str) -> str:
     head = f'{amount_raw:064x}{delivery_period:064x}'
     # offsets for the two strings are relative to the start of the argument block
-    strings = encode_string_args(title, description)
+    strings = encode_string_args(title, description)[128:]
     first_offset = 32 * 4
     second_offset = first_offset + 32 + ((len(title.encode()) + 31) // 32 * 32)
     tail = f'{first_offset:064x}{second_offset:064x}{strings}'
@@ -146,3 +145,11 @@ async def build_tx(eth: EthClient, from_address: str, call: FunctionCall) -> Uns
 
 def dumps(value: object) -> str:
     return json.dumps(value, separators=(',', ':'), default=str)
+
+
+def encode_note(task_id: int, note: str, paid: int | None = None) -> str:
+    head = f'{task_id:064x}'
+    if paid is not None:
+        head += f'{paid:064x}'
+    offset = len(head) // 2 + 32
+    return head + f'{offset:064x}' + encode_string_args(note)[64:]

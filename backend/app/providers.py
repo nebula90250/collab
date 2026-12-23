@@ -23,6 +23,9 @@ class DbProvider(Provider):
         engine = create_async_engine(settings.database_url, echo=settings.debug)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if conn.dialect.name == 'postgresql':
+                for stage in ('SUBMITTED', 'REVISION', 'DISPUTED'):
+                    await conn.exec_driver_sql(f"ALTER TYPE taskstatus ADD VALUE IF NOT EXISTS '{stage}'")
         yield engine
         await engine.dispose()
 

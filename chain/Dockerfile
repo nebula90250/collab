@@ -9,9 +9,9 @@ COPY contracts/ ./
 # Compile at image build time so container startup does not depend on solc downloads.
 RUN forge build
 
-COPY chain/entrypoint.sh /usr/local/bin/chain-entrypoint
-RUN chmod +x /usr/local/bin/chain-entrypoint
+COPY chain/entrypoint.sh /tmp/chain-entrypoint.sh
+RUN sed 's/\r$//' /tmp/chain-entrypoint.sh > /tmp/chain-entrypoint && chmod +x /tmp/chain-entrypoint
 
 EXPOSE 8545
 
-ENTRYPOINT ["/usr/local/bin/chain-entrypoint"]
+ENTRYPOINT ["/tmp/chain-entrypoint"]
