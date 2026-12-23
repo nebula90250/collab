@@ -1,0 +1,13 @@
+# Python autotests for Collab (backend API + contracts via Anvil + frontend server)
+pytest>=8.4
+httpx>=0.27
+eth-account>=0.13
+eth-abi>=5.1
+
+# Backend runtime dependencies needed to import app.* modules in unit tests
+fastapi>=0.115
+sqlalchemy[asyncio]>=2.0
+aiosqlite>=0.20
+pydantic>=2.8
+pydantic-settings>=2.4
+dishka>=1.4

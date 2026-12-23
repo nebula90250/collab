@@ -1,0 +1,8 @@
+# Optional override for running the stack when the default chain image build
+# cannot download solc:
+#   docker compose -f docker-compose.yml -f autotests/docker/compose.chain.yml up -d --build
+services:
+  chain:
+    build:
+      context: .
+      dockerfile: autotests/docker/chain.Dockerfile
