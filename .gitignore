@@ -26,3 +26,7 @@ target
 *.pyc
 .claude
 .vscode
+
+# Foundry build artifacts
+contracts/out/
+contracts/cache/

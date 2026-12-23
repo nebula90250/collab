@@ -17,6 +17,35 @@ services:
       retries: 10
       start_period: 5s
 
+  # Local EVM node (Anvil) with CollabToken + CollabEscrow deployed on startup.
+  # Default state is fresh on every container start; the deployer is Anvil account #0
+  # (public test key), so the contract addresses below are deterministic.
+  chain:
+    build:
+      context: .
+      dockerfile: chain/Dockerfile
+    restart: unless-stopped
+    environment:
+      CHAIN_ID: ${CHAIN_ID:-31337}
+      TOKEN_ADDRESS: ${TOKEN_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+      ESCROW_ADDRESS: ${ESCROW_ADDRESS:-0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512}
+      ADMIN_ADDRESS: ${ADMIN_ADDRESS:-0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266}
+      INITIAL_SUPPLY: ${INITIAL_SUPPLY:-10000000000000000000000000}
+      DEPLOYER_PRIVATE_KEY: ${DEPLOYER_PRIVATE_KEY:-0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80}
+    ports:
+      - "${CHAIN_PORT:-8545}:8545"
+    healthcheck:
+      # Healthy only once both contracts actually have code on-chain.
+      test:
+        - CMD-SHELL
+        - >-
+          cast code $$TOKEN_ADDRESS --rpc-url http://127.0.0.1:8545 | grep -qE '0x[0-9a-fA-F]{10}'
+          && cast code $$ESCROW_ADDRESS --rpc-url http://127.0.0.1:8545 | grep -qE '0x[0-9a-fA-F]{10}'
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
   backend:
     build:
       context: ./backend
@@ -24,10 +53,10 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-collab}:${POSTGRES_PASSWORD:-collab}@db:5432/${POSTGRES_DB:-collab}
-      RPC_URL: ${RPC_URL:-http://host.docker.internal:8545}
+      RPC_URL: ${RPC_URL:-http://chain:8545}
       CHAIN_ID: ${CHAIN_ID:-31337}
-      TOKEN_ADDRESS: ${TOKEN_ADDRESS:-0x0000000000000000000000000000000000000000}
-      ESCROW_ADDRESS: ${ESCROW_ADDRESS:-0x0000000000000000000000000000000000000000}
+      TOKEN_ADDRESS: ${TOKEN_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+      ESCROW_ADDRESS: ${ESCROW_ADDRESS:-0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512}
       TOKEN_DECIMALS: ${TOKEN_DECIMALS:-18}
       INDEXER_ENABLED: ${INDEXER_ENABLED:-true}
       INDEXER_INTERVAL_SECONDS: ${INDEXER_INTERVAL_SECONDS:-2}
@@ -37,8 +66,10 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      chain:
+        condition: service_healthy
     extra_hosts:
-      # Lets the container reach an RPC node running on the host (localhost:8545).
+      # Still lets the container reach an RPC node running on the host if RPC_URL is overridden.
       - "host.docker.internal:host-gateway"
     healthcheck:
       test:

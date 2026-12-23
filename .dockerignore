@@ -1,0 +1,10 @@
+# Root build context is used by the local chain image (chain/Dockerfile).
+.git
+backend/.venv
+**/__pycache__
+*.pyc
+*.pyo
+.env
+*.log
+contracts/out
+contracts/cache
