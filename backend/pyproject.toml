@@ -1,0 +1,22 @@
+[project]
+name = "collab-backend"
+version = "0.1.0"
+description = "Testnet freelance platform backend: FastAPI + Dishka + SQLAlchemy"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "dishka>=1.4",
+    "sqlalchemy[asyncio]>=2.0",
+    "aiosqlite>=0.20",
+    "pydantic>=2.8",
+    "pydantic-settings>=2.4",
+    "httpx>=0.27",
+    "asyncpg>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyflakes>=4.1.0",
+]
